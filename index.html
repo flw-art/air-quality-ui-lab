@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>3.5寸圆屏 UI 实验室</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background:#0a0d11; color:#cfd6dd; font-family:"Microsoft YaHei",sans-serif;
+         display:flex; min-height:100vh; }
+  #stage { flex:0 0 auto; padding:20px; position:sticky; top:0; height:100vh;
+           display:flex; flex-direction:column; align-items:center; gap:10px; }
+  canvas { background:#0d1015; border-radius:50%; width:min(88vh,720px); height:min(88vh,720px);
+           cursor:pointer; box-shadow:0 0 30px #1a2027; touch-action:none; user-select:none; }
+  #hint  { font-size:13px; color:#5c646c; }
+  #panel { flex:1; padding:20px 24px; max-width:460px; }
+  h1 { font-size:18px; margin-bottom:12px; color:#f2f4f6; }
+  h2 { font-size:14px; margin:18px 0 8px; color:#4ade80; border-bottom:1px solid #222a32; padding-bottom:4px; }
+  .row { display:flex; align-items:center; gap:8px; margin:6px 0; font-size:13px; }
+  .row label { width:118px; flex:0 0 auto; color:#9aa1a9; }
+  .row input[type=range] { flex:1; accent-color:#4ade80; }
+  .row input[type=number], .row input[type=text] { width:74px; background:#151a20; border:1px solid #2a323b;
+         color:#f2f4f6; border-radius:4px; padding:3px 6px; font-size:13px; }
+  .row input[type=color] { width:40px; height:24px; border:none; background:none; padding:0; }
+  .val { width:64px; text-align:right; color:#f2f4f6; font-variant-numeric:tabular-nums; }
+  button { background:#1d5c37; color:#eafff2; border:none; border-radius:6px;
+           padding:9px 18px; font-size:14px; cursor:pointer; margin:14px 8px 0 0; }
+  button:hover { background:#257a49; }
+  button.ghost { background:#222a32; color:#cfd6dd; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="cv" width="800" height="800"></canvas>
+  <div id="hint">点卫星位 → 详情 · 点中心 → 设置/返回 · 滑动切页 · 设置页里滑条可拖、开关可点</div>
+</div>
+<div id="panel">
+  <h1>3.5″ 圆屏 UI 实验室（800×800）</h1>
+  <div id="ctl"></div>
+  <button id="export">导出当前页 PNG</button>
+  <button id="reset" class="ghost">恢复默认</button>
+</div>
+
+<script>
+/* ============ 默认参数（改这里=改默认值，面板上可实时调） ============ */
+const DEF = {
+  // 数值
+  nai:1080, tvoc:0.12, hcho:0.045, odor:150, temp:24.6, hum:62.3, co2:612,
+  timeStr:"auto", pillText:"优 · 空气清新", showTime:true,
+  coolOn:false, heatOn:true, alarmOn:false,   // 制冷/制热/报警 模块状态
+  // 阈值（与固件 ratio 映射一致：单向指标 good_max/bad_at，区间指标 lo/hi/bad_dist）
+  tvocGood:0.30, tvocBad:1.0, hchoGood:0.08, hchoBad:0.20,
+  odorGood:100,  odorBad:300, co2Good:800,   co2Bad:2000,
+  tempLo:18, tempHi:28, tempDist:14, humLo:40, humHi:60, humDist:20,
+  // 颜色
+  cGood:"#4ade80", cFair:"#f5b83d", cBad:"#f26d5f",
+  cValue:"#f2f4f6", cName:"#9aa1a9", cUnit:"#6e757d", cBg:"#0d1015",
+  cRing:"#262c33", cDisc:"#151a20",
+  // 布局
+  ringR:360, ringW:10, discR:205, orbit:273,
+  fontScale:1.0, gapName:46, gapUnit:44, brightness:100,
+  showTicks:true, _v:6,
+};
+let S = JSON.parse(localStorage.getItem("ui35") || "null") || {...DEF};
+S = {...DEF, ...S};                 // 补齐新版新增字段
+if(S._v !== 6){
+  if(S._v < 4){ S.ringW=DEF.ringW; S.gapName=DEF.gapName; S.gapUnit=DEF.gapUnit;
+    S.timeStr="auto"; S.showTime=true; }
+  S.showTicks = true;               // v6: 恢复全圈刻度标尺(60格主次刻度)
+  S._v = 6;
+}
+const save = () => localStorage.setItem("ui35", JSON.stringify(S));
+
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const CX = 400, CY = 400;
+const hex2rgb = h => [1,3,5].map(i => parseInt(h.substr(i,2),16));
+const mix = (a,b,t) => a.map((v,i)=>Math.round(v+(b[i]-v)*t));
+const dim = (c,k) => c.map(v=>Math.round(v*k));
+
+/* ---- 与固件一致的比例→颜色映射 ---- */
+function ratioLow(v,g,b){ if(v<=0)return 0; if(v<=g)return v/g*110; if(v>=b)return 254; return 110+(v-g)/(b-g)*144; }
+function ratioRange(v,lo,hi,bd){ const d=v<lo?lo-v:(v>hi?v-hi:0); return Math.min(254, d/bd*254); }
+function ratioColor(r){
+  const G=hex2rgb(S.cGood), F=hex2rgb(S.cFair), B=hex2rgb(S.cBad);
+  return r<128 ? mix(G,F,r/127) : mix(F,B,(r-128)/126);
+}
+const METRICS = [
+  {k:"tvoc", nm:"TVOC", fmt:v=>v.toFixed(2), un:"mg/m3", ang:270, ratio:()=>ratioLow(S.tvoc,S.tvocGood,S.tvocBad)},
+  {k:"hcho", nm:"甲醛",  fmt:v=>v.toFixed(3), un:"mg/m3", ang:330, ratio:()=>ratioLow(S.hcho,S.hchoGood,S.hchoBad)},
+  {k:"odor", nm:"异味",  fmt:v=>v<=100?"优":(v<=200?"良":"差"), un:"", ang:30, ratio:()=>ratioLow(S.odor,S.odorGood,S.odorBad)},
+  {k:"temp", nm:"温度",  fmt:v=>v.toFixed(1), un:"°C", ang:90,  ratio:()=>ratioRange(S.temp,S.tempLo,S.tempHi,S.tempDist)},
+  {k:"hum",  nm:"湿度",  fmt:v=>v.toFixed(1), un:"%RH", ang:150, ratio:()=>ratioRange(S.hum,S.humLo,S.humHi,S.humDist)},
+  {k:"co2",  nm:"CO2",   fmt:v=>Math.round(v)+"", un:"ppm", ang:210, ratio:()=>ratioLow(S.co2,S.co2Good,S.co2Bad)},
+];
+/* 卫星位坐标: ang 为 LVGL 角(0=3点钟方向, 顺时针), 270=正上方 */
+function sp(ang){ const a=ang*Math.PI/180; return { x: CX + S.orbit*Math.cos(a), y: CY + S.orbit*Math.sin(a) }; }
+
+function text(str,x,y,px,fill,align="center",bold=false,cn=false){
+  ctx.fillStyle = fill;
+  ctx.font = `${bold?"bold ":""}${px}px ${cn?'"Microsoft YaHei"':'Arial'}, "Microsoft YaHei", sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = "middle";
+  ctx.fillText(str,x,y);
+}
+/* 每段弧的中心一条对位刻度: 弧中心 ↔ 数据, 一眼对应; 面板上可再开全圈标尺 */
+function drawTicks(){
+  for(const m of METRICS){
+    const a=m.ang*Math.PI/180;
+    const r2=S.ringR-S.ringW/2-6, r1=r2-26;
+    ctx.strokeStyle="#8a939c"; ctx.lineWidth=4; ctx.lineCap="round";
+    ctx.beginPath();
+    ctx.moveTo(CX+r1*Math.cos(a), CY+r1*Math.sin(a));
+    ctx.lineTo(CX+r2*Math.cos(a), CY+r2*Math.sin(a));
+    ctx.stroke();
+  }
+  if(!S.showTicks) return;
+  for(let i=0;i<60;i++){                      // 全圈标尺(可选)
+    if(i%10===5) continue;                    // 弧中心位已被对位刻度占用
+    const a=i*6*Math.PI/180, major=i%5===0;
+    const r2=S.ringR-S.ringW/2-6, r1=r2-(major?22:12);
+    ctx.strokeStyle=major?"#8a939c":"#4a525b";
+    ctx.lineWidth=major?4:2; ctx.lineCap="round";
+    ctx.beginPath();
+    ctx.moveTo(CX+r1*Math.cos(a), CY+r1*Math.sin(a));
+    ctx.lineTo(CX+r2*Math.cos(a), CY+r2*Math.sin(a));
+    ctx.stroke();
+  }
+}
+function solidArc(r,w,a0,a1,c){
+  ctx.lineCap="round"; ctx.lineWidth=w;
+  ctx.strokeStyle=`rgb(${c.join(",")})`;
+  ctx.beginPath();
+  ctx.arc(CX,CY,r,a0*Math.PI/180,a1*Math.PI/180);   /* 角度与 LVGL 同约定: 0°=3点钟, 顺时针 */
+  ctx.stroke();
+}
+const SEGANG = { tvoc:[246,294], hcho:[306,354], odor:[6,54], temp:[66,114], hum:[126,174], co2:[186,234] };
+
+let page = "main", focus = null;
+
+/* ============ 主页 ============ */
+/* ---- 矢量状态图标（MCU 端用线段即可复刻，不依赖字体） ---- */
+function iconSnow(x,y,r,c){
+  ctx.strokeStyle=c; ctx.lineWidth=3; ctx.lineCap="round";
+  for(let i=0;i<6;i++){
+    const a=i*Math.PI/3;
+    ctx.beginPath(); ctx.moveTo(x,y);
+    ctx.lineTo(x+r*Math.cos(a), y+r*Math.sin(a)); ctx.stroke();
+    const bx=x+r*0.55*Math.cos(a), by=y+r*0.55*Math.sin(a);
+    for(const s of [-1,1]){
+      const b=a+s*Math.PI/5;
+      ctx.beginPath(); ctx.moveTo(bx,by);
+      ctx.lineTo(bx+r*0.35*Math.cos(b), by+r*0.35*Math.sin(b)); ctx.stroke();
+    }
+  }
+}
+function iconFlame(x,y,r,c){
+  ctx.fillStyle=c;
+  ctx.beginPath();
+  ctx.moveTo(x, y-r);
+  ctx.bezierCurveTo(x+r*0.9, y-r*0.1, x+r*0.7, y+r*0.55, x, y+r);
+  ctx.bezierCurveTo(x-r*0.7, y+r*0.55, x-r*0.9, y-r*0.1, x, y-r);
+  ctx.fill();
+  ctx.fillStyle=S.cDisc;
+  ctx.beginPath(); ctx.arc(x, y+r*0.45, r*0.32, 0, 7); ctx.fill();
+}
+function iconBell(x,y,r,c){
+  ctx.fillStyle=c;
+  ctx.beginPath();
+  ctx.arc(x, y-r*0.1, r*0.75, Math.PI, 0);
+  ctx.lineTo(x+r*0.95, y+r*0.55); ctx.lineTo(x-r*0.95, y+r*0.55);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y+r*0.85, r*0.22, 0, 7); ctx.fill();
+}
+function drawModuleIcons(){
+  // 只显示一个图标: 报警 > 制冷 > 制热, 都不工作则不显示
+  const it = S.alarmOn ? {col:S.cBad,    fn:iconBell }
+           : S.coolOn  ? {col:"#5AC8FA", fn:iconSnow }
+           : S.heatOn  ? {col:"#FF9F43", fn:iconFlame} : null;
+  if(it) it.fn(CX, 216, 17, it.col);
+}
+
+function drawMain(){
+  ctx.fillStyle=S.cBg; ctx.fillRect(0,0,800,800);
+  drawTicks();          // 6 条对位刻度常显; 全圈标尺由 showTicks 控制(函数内部判断)
+  ctx.strokeStyle=S.cRing; ctx.lineWidth=S.ringW;
+  ctx.beginPath(); ctx.arc(CX,CY,S.ringR,0,7); ctx.stroke();
+  for(const m of METRICS){
+    solidArc(S.ringR,S.ringW,...SEGANG[m.k],ratioColor(m.ratio()));
+  }
+  const fs=S.fontScale;
+  // 中心圆盘（先画盘，避免压住卫星位文字）；细描边与参考稿一致
+  ctx.fillStyle=S.cDisc; ctx.strokeStyle="#39414a"; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.arc(CX,CY,S.discR,0,7); ctx.fill(); ctx.stroke();
+  for(const m of METRICS){
+    const p=sp(m.ang), c=ratioColor(m.ratio());
+    text(m.nm, p.x, p.y-S.gapName*fs, 26*fs, S.cName, "center", false, true);
+    text(m.fmt(S[m.k]), p.x, p.y, 56*fs, S.cValue, "center", true, m.k==="odor");
+    if(m.un) text(m.un, p.x, p.y+S.gapUnit*fs, 24*fs, S.cUnit, "center", false, true);
+  }
+  text("负氧离子", CX, 262, 38, S.cName, "center", false, true);
+  drawModuleIcons();
+  text(Math.round(S.nai)+"", CX, 372, 150, S.cValue, "center", true);
+  text("个/cm3", CX, 470, 28, S.cUnit, "center", false, true);
+  // 胶囊：宽度按文字自适应
+  const pc = ratioColor(S.nai>=5000?0:(S.nai>=1000?80:200));
+  ctx.font='24px "Microsoft YaHei"';
+  const tw = ctx.measureText(S.pillText).width + 44;
+  ctx.strokeStyle=`rgb(${pc.join(",")})`; ctx.fillStyle=`rgba(${pc.join(",")},0.15)`;
+  ctx.lineWidth=2; ctx.beginPath();
+  ctx.roundRect(CX-tw/2, 498, tw, 44, 22); ctx.fill(); ctx.stroke();
+  text(S.pillText, CX, 521, 24, `rgb(${pc.join(",")})`, "center", false, true);
+  if(S.showTime){
+    const t = S.timeStr === "auto" ? new Date().toTimeString().slice(0,5) : S.timeStr;
+    text(t, CX, 572, 52, S.cValue, "center", true);
+  }
+}
+
+/* ============ 详情页 ============ */
+function seeded(key){ let h=2166136261; for(const c of key) h=(h^c.charCodeAt(0))*16777619>>>0;
+  return ()=>{ h=(h*1664525+1013904223)>>>0; return h/4294967296; }; }
+function drawDetail(){
+  ctx.fillStyle=S.cBg; ctx.fillRect(0,0,800,800);
+  ctx.strokeStyle=S.cRing; ctx.lineWidth=S.ringW;
+  ctx.beginPath(); ctx.arc(CX,CY,S.ringR,0,7); ctx.stroke();
+  for(const m of METRICS){ solidArc(S.ringR,S.ringW,...SEGANG[m.k],dim(ratioColor(m.ratio()),0.5)); }
+  ctx.fillStyle=S.cDisc; ctx.strokeStyle="#242b33"; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(CX,CY,235,0,7); ctx.fill(); ctx.stroke();
+  const m=focus, base=S[m.k]==0?1:S[m.k];
+  text(m.nm, CX, 212, 40, S.cName, "center", false, true);
+  text(m.fmt(S[m.k]), CX, 318, m.k==="odor"?110:130, S.cValue, "center", true, m.k==="odor");
+  if(m.un) text(m.un, CX, 408, 30, S.cUnit, "center", false, true);
+  // 伪 24h 趋势（演示数据）
+  const rnd=seeded(m.k), pts=[]; let v=0;
+  for(let i=0;i<24;i++){ v+=(rnd()-0.45)*0.08; pts.push(base*(1+v*0.3)); }
+  const lo=Math.min(...pts), hi=Math.max(...pts), pad=(hi-lo||1)*0.15;
+  const x0=250,x1=550,y0=448,y1=532;
+  ctx.strokeStyle=S.cGood; ctx.lineWidth=4; ctx.lineJoin="round"; ctx.beginPath();
+  pts.forEach((p,i)=>{ const x=x0+(x1-x0)*i/23, y=y1-(y1-y0)*(p-lo+pad)/(hi-lo+2*pad);
+    i?ctx.lineTo(x,y):ctx.moveTo(x,y); }); ctx.stroke();
+  const lx=x1, ly=y1-(y1-y0)*(pts[23]-lo+pad)/(hi-lo+2*pad);
+  ctx.fillStyle=S.cGood; ctx.beginPath(); ctx.arc(lx,ly,6,0,7); ctx.fill();
+  text("0时",x0,y1+20,20,S.cUnit,"center",false,true);
+  text("24小时趋势",CX,y1+20,20,S.cUnit,"center",false,true);
+  text("现在",x1,y1+20,20,S.cUnit,"center",false,true);
+  text(`最低 ${m.fmt(lo)} · 最高 ${m.fmt(hi)}`, CX, 622, 26, S.cName, "center", false, true);
+  text("点击中心返回主页", CX, 720, 20, S.cUnit, "center", false, true);
+}
+
+/* ============ 设置页 ============ */
+function drawSettings(){
+  ctx.fillStyle=S.cBg; ctx.fillRect(0,0,800,800);
+  ctx.strokeStyle=S.cRing; ctx.lineWidth=S.ringW;
+  ctx.beginPath(); ctx.arc(CX,CY,S.ringR,0,7); ctx.stroke();
+  text("设置", CX, 120, 44, S.cValue, "center", false, true);
+  text("屏幕亮度", 250, 210, 30, S.cName, "center", false, true);
+  const bx0=300,bx1=560,by=262;
+  ctx.fillStyle=S.cRing; ctx.beginPath(); ctx.roundRect(bx0,by-8,bx1-bx0,16,8); ctx.fill();
+  ctx.fillStyle=S.cGood; ctx.beginPath();
+  ctx.roundRect(bx0,by-8,(bx1-bx0)*S.brightness/100,16,8); ctx.fill();
+  ctx.fillStyle=S.cValue; ctx.beginPath();
+  ctx.arc(bx0+(bx1-bx0)*S.brightness/100,by,16,0,7); ctx.fill();
+  text(S.brightness+"%", 620, by, 26, S.cValue);
+  text("时间显示", 250, 340, 30, S.cName, "center", false, true);
+  const swx=470,swy=368;
+  ctx.fillStyle=S.showTime?S.cGood:S.cRing; ctx.beginPath(); ctx.roundRect(swx,swy,96,44,22); ctx.fill();
+  ctx.fillStyle=S.cValue; ctx.beginPath();
+  ctx.arc(S.showTime?swx+96-22:swx+22, swy+22, 19, 0, 7); ctx.fill();
+  text(S.showTime?"已开启":"已关闭", 620, swy+22, 26, S.cValue, "center", false, true);
+  text("传感器", 250, 470, 30, S.cName, "center", false, true);
+  [["空气",1],["异味",1],["离子",1],["RTC",0]].forEach(([nm,on],i)=>{
+    const x=330+i*90;
+    ctx.fillStyle=on?S.cGood:S.cBad; ctx.beginPath(); ctx.arc(x,522,8,0,7); ctx.fill();
+    text(nm,x,560,20,S.cName,"center",false,true);
+  });
+  // 时间设置入口
+  text("时间设置", 250, 640, 30, S.cName, "center", false, true);
+  const ts = S.timeStr==="auto" ? new Date().toTimeString().slice(0,5) : S.timeStr;
+  text(ts+"  ›", 470, 648, 26, S.cValue, "center", true);
+  for(let i=0;i<2;i++){ ctx.fillStyle=i===1?S.cGood:S.cRing;
+    ctx.beginPath(); ctx.arc(CX+(i-0.5)*26,730,6,0,7); ctx.fill(); }
+  text("左右滑动切换页面", CX, 700, 20, S.cUnit, "center", false, true);
+}
+
+/* ============ 时间设置页 ============ */
+let editH = 9, editM = 30;
+function drawTimeEdit(){
+  ctx.fillStyle=S.cBg; ctx.fillRect(0,0,800,800);
+  ctx.strokeStyle=S.cRing; ctx.lineWidth=S.ringW;
+  ctx.beginPath(); ctx.arc(CX,CY,S.ringR,0,7); ctx.stroke();
+  text("时间设置", CX, 140, 40, S.cValue, "center", false, true);
+  const cols=[{x:CX-115, v:editH, max:24}, {x:CX+115, v:editM, max:60}];
+  for(const c of cols){
+    // 上/下三角按钮
+    ctx.fillStyle=S.cGood;
+    ctx.beginPath(); ctx.moveTo(c.x,250); ctx.lineTo(c.x-26,296); ctx.lineTo(c.x+26,296); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(c.x,470); ctx.lineTo(c.x-26,424); ctx.lineTo(c.x+26,424); ctx.closePath(); ctx.fill();
+    text(String(c.v).padStart(2,"0"), c.x, 360, 96, S.cValue, "center", true);
+  }
+  text(":", CX, 352, 80, S.cValue, "center", true);
+  // 保存 / 取消
+  ctx.fillStyle=S.cGood; ctx.beginPath(); ctx.roundRect(CX-200,560,180,64,32); ctx.fill();
+  text("保存", CX-110, 592, 30, "#0D1015", "center", false, true);
+  ctx.fillStyle=S.cRing; ctx.beginPath(); ctx.roundRect(CX+20,560,180,64,32); ctx.fill();
+  text("取消", CX+110, 592, 30, S.cValue, "center", false, true);
+  text("点上下箭头调整 · 保存后写入 RTC", CX, 680, 20, S.cUnit, "center", false, true);
+}
+
+function render(){
+  if(page==="main") drawMain();
+  else if(page==="detail") drawDetail();
+  else if(page==="time") drawTimeEdit();
+  else drawSettings();
+  // 亮度预览
+  if(S.brightness<100){ ctx.fillStyle=`rgba(0,0,0,${1-S.brightness/100})`; ctx.fillRect(0,0,800,800); }
+}
+
+/* ============ 触摸模拟: 点按 + 左右滑动 + 设置页控件 ============ */
+const SLIDER = {x0:300, x1:560, y:262};                 // 设置页亮度条(800坐标)
+const TOGGLE = {x0:460, x1:576, y0:352, y1:418};        // 设置页时间开关
+function syncPanel(k){
+  const el=document.querySelector(`input[data-k="${k}"]`); if(!el) return;
+  if(el.type==="checkbox") el.checked=S[k]; else el.value=S[k];
+  const v=document.getElementById("v_"+k); if(v) v.textContent=S[k];
+}
+function applyBrightness(x){
+  S.brightness=Math.max(10,Math.min(100,Math.round((x-SLIDER.x0)/(SLIDER.x1-SLIDER.x0)*100/5)*5));
+  save(); syncPanel("brightness"); render();
+}
+let pDown = null, slideDrag = false;
+cv.addEventListener("pointerdown", e=>{
+  pDown = { x: e.clientX, y: e.clientY };
+  cv.setPointerCapture(e.pointerId);
+  const r = cv.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * 800;
+  if(page === "settings" && x >= SLIDER.x0-20 && x <= SLIDER.x1+20 &&
+     Math.abs((e.clientY - r.top) / r.height * 800 - SLIDER.y) < 30){
+    slideDrag = true; applyBrightness(x);
+  }
+});
+cv.addEventListener("pointermove", e=>{
+  if(!slideDrag) return;
+  const r = cv.getBoundingClientRect();
+  applyBrightness((e.clientX - r.left) / r.width * 800);
+});
+cv.addEventListener("pointerup", e=>{
+  if(slideDrag){ slideDrag = false; pDown = null; return; }
+  if(!pDown) return;
+  const dx = e.clientX - pDown.x, dy = e.clientY - pDown.y;
+  pDown = null;
+  const r = cv.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * 800;
+  const y = (e.clientY - r.top) / r.height * 800;
+  if(Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)){
+    page = dx < 0 ? "settings" : "main";      // 左滑→设置, 右滑→主页
+  } else if(Math.hypot(dx, dy) < 15){         // 点按
+    if(page === "main"){
+      if(Math.hypot(x - CX, y - CY) < S.discR){ page = "settings"; }
+      else for(const m of METRICS){ const p = sp(m.ang);
+        if(Math.hypot(x - p.x, y - p.y) < 80){ focus = m; page = "detail"; break; } }
+    } else if(page === "detail"){
+      if(Math.hypot(x - CX, y - CY) < 235) page = "main";
+    } else if(page === "settings"){            // 设置页
+      if(x >= TOGGLE.x0 && x <= TOGGLE.x1 && y >= TOGGLE.y0 && y <= TOGGLE.y1){
+        S.showTime = !S.showTime; save(); syncPanel("showTime");
+      } else if(x >= 250 && x <= 560 && y >= 600 && y <= 680){
+        const now = S.timeStr==="auto" ? new Date().toTimeString().slice(0,5) : S.timeStr;
+        editH = parseInt(now.slice(0,2),10); editM = parseInt(now.slice(3,5),10);
+        page = "time";
+      } else page = "main";
+    } else if(page === "time"){                // 时间设置页
+      const pad2 = n => String(n).padStart(2,"0");
+      if(y >= 230 && y <= 310 && Math.abs(x-(CX-115)) < 60)      editH = (editH+1) % 24;
+      else if(y >= 410 && y <= 490 && Math.abs(x-(CX-115)) < 60) editH = (editH+23) % 24;
+      else if(y >= 230 && y <= 310 && Math.abs(x-(CX+115)) < 60) editM = (editM+1) % 60;
+      else if(y >= 410 && y <= 490 && Math.abs(x-(CX+115)) < 60) editM = (editM+59) % 60;
+      else if(y >= 550 && y <= 635 && x >= CX-200 && x <= CX-20){
+        S.timeStr = pad2(editH)+":"+pad2(editM); save(); syncPanel("timeStr"); page = "settings";
+      }
+      else if(y >= 550 && y <= 635 && x >= CX+20 && x <= CX+200) page = "settings";
+    }
+  }
+  render();
+});
+window.addEventListener("keydown", e=>{
+  if(e.key==="ArrowRight") page="settings";
+  if(e.key==="ArrowLeft")  page="main";
+  render();
+});
+
+/* ============ 控制面板 ============ */
+const G=(title,rows)=>`<h2>${title}</h2>`+rows.map(r=>{
+  if(r.t==="range") return `<div class="row"><label>${r.l}</label>
+    <input type="range" min="${r.min}" max="${r.max}" step="${r.step}" value="${S[r.k]}" data-k="${r.k}">
+    <span class="val" id="v_${r.k}">${S[r.k]}</span></div>`;
+  if(r.t==="color") return `<div class="row"><label>${r.l}</label>
+    <input type="color" value="${S[r.k]}" data-k="${r.k}"></div>`;
+  if(r.t==="text") return `<div class="row"><label>${r.l}</label>
+    <input type="text" style="width:180px" value="${S[r.k]}" data-k="${r.k}"></div>`;
+  if(r.t==="check") return `<div class="row"><label>${r.l}</label>
+    <input type="checkbox" ${S[r.k]?"checked":""} data-k="${r.k}"></div>`;
+}).join("");
+
+document.getElementById("ctl").innerHTML =
+  G("传感器数值",[
+    {t:"range",k:"nai", l:"负氧离子", min:0,max:9999,step:10},
+    {t:"range",k:"tvoc",l:"TVOC mg/m3", min:0,max:2,step:0.01},
+    {t:"range",k:"hcho",l:"甲醛 mg/m3", min:0,max:0.5,step:0.005},
+    {t:"range",k:"odor",l:"异味等级值", min:0,max:400,step:5},
+    {t:"range",k:"temp",l:"温度 °C",   min:0,max:45,step:0.1},
+    {t:"range",k:"hum", l:"湿度 %RH",  min:0,max:100,step:0.1},
+    {t:"range",k:"co2", l:"CO2 ppm",   min:350,max:3000,step:5},
+  ])+
+  G("模块状态（图标显示）",[
+    {t:"check",k:"coolOn", l:"制冷运行"},
+    {t:"check",k:"heatOn", l:"制热运行"},
+    {t:"check",k:"alarmOn",l:"报警"},
+  ])+
+  G("渐变阈值（优→差）",[
+    {t:"range",k:"tvocGood",l:"TVOC 优上限", min:0.05,max:1,step:0.01},
+    {t:"range",k:"tvocBad", l:"TVOC 差起点", min:0.3,max:3,step:0.05},
+    {t:"range",k:"hchoGood",l:"甲醛 优上限", min:0.02,max:0.3,step:0.005},
+    {t:"range",k:"hchoBad", l:"甲醛 差起点", min:0.08,max:0.6,step:0.01},
+    {t:"range",k:"odorGood",l:"异味 优上限", min:20,max:300,step:10},
+    {t:"range",k:"odorBad", l:"异味 差起点", min:100,max:500,step:10},
+    {t:"range",k:"co2Good", l:"CO2 优上限", min:400,max:1500,step:25},
+    {t:"range",k:"co2Bad",  l:"CO2 差起点", min:800,max:4000,step:50},
+    {t:"range",k:"tempLo",  l:"温度 下限",  min:0,max:30,step:0.5},
+    {t:"range",k:"tempHi",  l:"温度 上限",  min:15,max:40,step:0.5},
+    {t:"range",k:"tempDist",l:"温度 差距离", min:4,max:25,step:1},
+    {t:"range",k:"humLo",   l:"湿度 下限",  min:10,max:60,step:1},
+    {t:"range",k:"humHi",   l:"湿度 上限",  min:40,max:90,step:1},
+    {t:"range",k:"humDist", l:"湿度 差距离", min:5,max:40,step:1},
+  ])+
+  G("颜色",[
+    {t:"color",k:"cGood",l:"优（绿）"},{t:"color",k:"cFair",l:"良（黄）"},
+    {t:"color",k:"cBad", l:"差（红）"},{t:"color",k:"cValue",l:"数值"},
+    {t:"color",k:"cName",l:"名称"},{t:"color",k:"cBg",l:"背景"},
+    {t:"color",k:"cRing",l:"底环"},{t:"color",k:"cDisc",l:"中心圆盘"},
+  ])+
+  G("布局",[
+    {t:"range",k:"ringR",  l:"外环半径", min:300,max:390,step:1},
+    {t:"range",k:"ringW",  l:"弧宽",     min:8,max:40,step:1},
+    {t:"range",k:"discR",  l:"中心盘半径", min:150,max:260,step:1},
+    {t:"range",k:"orbit",  l:"卫星轨道半径", min:220,max:330,step:1},
+    {t:"range",k:"fontScale",l:"字体缩放", min:0.7,max:1.4,step:0.02},
+    {t:"range",k:"gapName",l:"名称间距", min:30,max:100,step:1},
+    {t:"range",k:"gapUnit",l:"单位间距", min:30,max:100,step:1},
+    {t:"check",k:"showTicks",l:"外圈刻度"},
+  ])+
+  G("中心与预览",[
+    {t:"text", k:"pillText",l:"胶囊文字"},
+    {t:"text", k:"timeStr", l:"时间"},
+    {t:"check",k:"showTime",l:"显示时间"},
+    {t:"range",k:"brightness",l:"亮度预览 %", min:10,max:100,step:5},
+  ]);
+
+document.getElementById("ctl").addEventListener("input", e=>{
+  const k=e.target.dataset.k; if(!k) return;
+  S[k] = e.target.type==="checkbox" ? e.target.checked
+       : e.target.type==="range"    ? parseFloat(e.target.value)
+       : e.target.value;
+  const v=document.getElementById("v_"+k); if(v) v.textContent=S[k];
+  save(); render();
+});
+document.getElementById("reset").onclick=()=>{ S={...DEF}; save(); location.reload(); };
+document.getElementById("export").onclick=()=>{
+  const a=document.createElement("a");
+  a.download=`ui35_${page}_800x800.png`; a.href=cv.toDataURL("image/png"); a.click();
+};
+
+render();
+setInterval(()=>{ if(page==="main" && S.showTime && S.timeStr==="auto") render(); }, 1000);
+</script>
+</body>
+</html>
